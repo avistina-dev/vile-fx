@@ -36,7 +36,6 @@ jobs:
           echo "Вибрано: $OLD"
           sudo xcode-select -s "$OLD/Contents/Developer"
           xcodebuild -version
-          ls "$OLD/Contents/Developer/usr/bin" | grep -i "^rez" || echo "Rez відсутній"
 
       - name: Get and build Projucer
         shell: bash
@@ -120,6 +119,16 @@ jobs:
           echo "== xcodeproj у репозиторії"
           find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*"
 
+      - name: Neutralize Rez (AU resource fork not needed on modern macOS)
+        shell: bash
+        run: |
+          find . -name "include_juce_audio_plugin_client_AU.r" -not -path "./juce_tools/*" | while read f; do
+            echo "patch: $f"
+            echo "== було:"
+            cat "$f"
+            printf '/* intentionally empty */\n' > "$f"
+          done
+
       - name: Build AU
         shell: bash
         run: |
@@ -154,7 +163,7 @@ jobs:
         shell: bash
         run: |
           echo "===== ПОМИЛКИ ====="
-          grep -n -E "error:|Rez|fatal error|ld: " build.log | head -n 40 || true
+          grep -n -E "error:|fatal error|ld: |\*\* BUILD" build.log | head -n 40 || true
           echo "===== ОСТАННІ 30 РЯДКІВ ====="
           tail -n 30 build.log
 
@@ -171,6 +180,19 @@ jobs:
             lipo -archs "$c/Contents/MacOS/"* || true
           done
           cd out && zip -r ../au.zip . && cd ..
+
+      - name: Check AU registration (info only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "== AudioComponents в Info.plist"
+          plutil -p out/*.component/Contents/Info.plist | grep -A12 AudioComponents || echo "AudioComponents НЕ знайдено"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R out/*.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 3
+          echo "== auval -a"
+          auval -a || true
 
       - uses: actions/upload-artifact@v4
         with:
