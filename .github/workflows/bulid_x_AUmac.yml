@@ -196,5 +196,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: au
-          path: au.zip
+          name: vital_fx
+          path: vital_fx.component
