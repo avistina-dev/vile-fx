@@ -1,0 +1,142 @@
+name: build-au
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Архітектура"
+        type: choice
+        default: "universal"
+        options:
+          - universal
+          - x86_64
+          - arm64
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Get and build Projucer
+        run: |
+          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce_tools
+          xcodebuild -project juce_tools/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj \
+            -configuration Release \
+            CONFIGURATION_BUILD_DIR="$PWD/projucer_out" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
+          PROJUCER="$PWD/projucer_out/Projucer.app/Contents/MacOS/Projucer"
+          ls -la "$PROJUCER"
+          echo "PROJUCER=$PROJUCER" >> $GITHUB_ENV
+
+      - name: Patch .jucer (AU, effect, macOS exporter)
+        run: |
+          JUCER=$(find . -name "*.jucer" -path "*plugin*" -not -path "./third_party/*" -not -path "./juce_tools/*" | head -n 1)
+          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "./third_party/*" -not -path "./juce_tools/*" | head -n 1)
+          echo "JUCER=$JUCER" >> $GITHUB_ENV
+          echo "jucer: $JUCER"
+          echo "== усі .jucer"
+          find . -name "*.jucer" -not -path "./juce_tools/*"
+          python3 - "$JUCER" <<'EOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
+
+          # AU формат
+          m = re.search(r'pluginFormats="([^"]*)"', s)
+          if m:
+              if "buildAU" not in m.group(1):
+                  s = s.replace(m.group(0), 'pluginFormats="%s,buildAU"' % m.group(1))
+          else:
+              s = s.replace("<JUCERPROJECT ", '<JUCERPROJECT pluginFormats="buildAU" ', 1)
+
+          # ефект, не синтезатор
+          s = re.sub(r'pluginIsSynth="1"', 'pluginIsSynth="0"', s)
+          def fix(mm):
+              parts = [x for x in mm.group(1).split(",") if x and x != "pluginIsSynth"]
+              return 'pluginCharacteristicsValue="%s"' % ",".join(parts)
+          s = re.sub(r'pluginCharacteristicsValue="([^"]*)"', fix, s)
+          s = re.sub(r'\s+pluginAUMainType="[^"]*"', "", s)
+
+          # macOS експортер
+          if "<XCODE_MAC" in s:
+              print("XCODE_MAC already present")
+          else:
+              print("XCODE_MAC missing, adding")
+              lm = re.search(r'<LINUX_MAKE\b[^>]*?(/>|>.*?</LINUX_MAKE>)', s, re.S)
+              blk = lm.group(0) if lm else ""
+              mp = re.search(r'<MODULEPATHS>.*?</MODULEPATHS>', blk, re.S)
+              if not mp:
+                  mp = re.search(r'<MODULEPATHS>.*?</MODULEPATHS>', s, re.S)
+              mp = mp.group(0) if mp else ""
+              head = re.match(r'<LINUX_MAKE\b[^>]*>', blk)
+              head = head.group(0) if head else ""
+              extra = ""
+              for a in ("headerPath", "extraDefs"):
+                  am = re.search(r'\b%s="[^"]*"' % a, head)
+                  if am:
+                      extra += " " + am.group(0)
+              tn = re.search(r'targetName="([^"]*)"', blk)
+              tn = (' targetName="%s"' % tn.group(1)) if tn else ""
+              xc = ('<XCODE_MAC targetFolder="Builds/MacOSX"%s>'
+                    '<CONFIGURATIONS>'
+                    '<CONFIGURATION isDebug="1" name="Debug"%s/>'
+                    '<CONFIGURATION isDebug="0" name="Release" optimisation="3"%s/>'
+                    '</CONFIGURATIONS>%s</XCODE_MAC>') % (extra, tn, tn, mp)
+              if "</EXPORTFORMATS>" not in s:
+                  print("У .jucer нема EXPORTFORMATS"); sys.exit(1)
+              s = s.replace("</EXPORTFORMATS>", xc + "</EXPORTFORMATS>", 1)
+
+          open(p, "w", encoding="utf-8").write(s)
+          EOF
+          echo "== параметри плагіна"
+          grep -o 'plugin[A-Za-z]*="[^"]*"' "$JUCER" | head -n 20
+          echo "== експортери"
+          grep -oE '<(XCODE_MAC|LINUX_MAKE|VS20[0-9]+)[^>]*' "$JUCER" | cut -c1-250
+
+      - name: Resave project
+        run: |
+          "$PROJUCER" --resave "$JUCER"
+          echo "== xcodeproj у репозиторії"
+          find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*"
+
+      - name: Build AU
+        run: |
+          case "${{ inputs.arch }}" in
+            universal) ARCHS_VALUE="x86_64 arm64" ;;
+            x86_64)    ARCHS_VALUE="x86_64" ;;
+            arm64)     ARCHS_VALUE="arm64" ;;
+            *)         ARCHS_VALUE="x86_64 arm64" ;;
+          esac
+          echo "ARCHS: $ARCHS_VALUE"
+          XPROJ=$(find . -name "*.xcodeproj" -path "*MacOSX*" -not -path "./juce_tools/*" -not -path "./third_party/*" | head -n 1)
+          [ -z "$XPROJ" ] && XPROJ=$(find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*" | head -n 1)
+          echo "xcodeproj: $XPROJ"
+          [ -z "$XPROJ" ] && { echo "xcodeproj не знайдено"; exit 1; }
+          xcodebuild -list -project "$XPROJ"
+          SCHEME=$(xcodebuild -list -project "$XPROJ" | grep -E " AU$" | head -n 1 | sed 's/^ *//')
+          echo "scheme: $SCHEME"
+          xcodebuild -project "$XPROJ" -scheme "$SCHEME" -configuration Release \
+            ARCHS="$ARCHS_VALUE" ONLY_ACTIVE_ARCH=NO \
+            MACOSX_DEPLOYMENT_TARGET=10.13 \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
+
+      - name: Collect
+        run: |
+          mkdir out
+          find . -name "*.component" -type d -not -path "./juce_tools/*" | while read c; do
+            cp -R "$c" out/
+          done
+          for c in out/*.component; do
+            codesign --force --deep -s - "$c"
+            echo "== $c"
+            lipo -archs "$c/Contents/MacOS/"* || true
+          done
+          cd out && zip -r ../au.zip . && cd ..
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: au
+          path: au.zip
