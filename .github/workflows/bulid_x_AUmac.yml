@@ -111,7 +111,33 @@ jobs:
           grep -o 'plugin[A-Za-z]*="[^"]*"' "$JUCER" | head -n 20
           echo "== експортери"
           grep -oE '<(XCODE_MAC|LINUX_MAKE|VS20[0-9]+)[^>]*' "$JUCER" | cut -c1-250
+      - name: Force pure audio effect config
+        shell: bash
+        run: |
+          python3 - "$JUCER" <<'EOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf-8").read()
 
+          # прибрати MIDI-прапорці та synth з characteristics
+          def fix(m):
+              bad = {"pluginIsSynth", "pluginWantsMidiIn", "pluginProducesMidiOut", "pluginIsMidiEffectPlugin"}
+              parts = [x for x in m.group(1).split(",") if x and x not in bad]
+              return 'pluginCharacteristicsValue="%s"' % ",".join(parts)
+          s = re.sub(r'pluginCharacteristicsValue="([^"]*)"', fix, s)
+
+          for a in ("pluginIsSynth", "pluginWantsMidiIn", "pluginProducesMidiOut", "pluginIsMidiEffectPlugin"):
+              s = re.sub(r'\b%s="1"' % a, '%s="0"' % a, s)
+
+          # стерео вхід і вихід
+          if re.search(r'pluginChannelConfigs="[^"]*"', s):
+              s = re.sub(r'pluginChannelConfigs="[^"]*"', 'pluginChannelConfigs="{2, 2}"', s)
+          else:
+              s = s.replace("<JUCERPROJECT ", '<JUCERPROJECT pluginChannelConfigs="{2, 2}" ', 1)
+
+          open(p, "w", encoding="utf-8").write(s)
+          EOF
+          grep -o 'plugin[A-Za-z]*="[^"]*"' "$JUCER" | head -n 30
       - name: Resave project
         shell: bash
         run: |
