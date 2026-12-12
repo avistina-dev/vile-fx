@@ -1,4 +1,4 @@
-name: build-au
+name: vile_fx AU macOS
 
 on:
   workflow_dispatch:
@@ -9,149 +9,38 @@ on:
         default: "x86_64"
         options:
           - x86_64
-          - universal
           - arm64
-      runner:
-        description: "Образ macOS"
-        type: choice
-        default: "macos-15"
-        options:
-          - macos-15
-          - macos-14
-          - macos-latest
+          - universal
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Pick older Xcode
+      - name: Pick Xcode 16
         shell: bash
         run: |
-          ls -d /Applications/Xcode*.app
           OLD=$(ls -d /Applications/Xcode_*.app | sort -V | head -n 1)
-          echo "Вибрано: $OLD"
           sudo xcode-select -s "$OLD/Contents/Developer"
           xcodebuild -version
 
-      - name: Get and build Projucer
+      - name: Show what the author configured
         shell: bash
         run: |
-          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce_tools
-          xcodebuild -project juce_tools/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj \
-            -configuration Release \
-            CONFIGURATION_BUILD_DIR="$PWD/projucer_out" \
-            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
-          PROJUCER="$PWD/projucer_out/Projucer.app/Contents/MacOS/Projucer"
-          ls -la "$PROJUCER"
-          echo "PROJUCER=$PROJUCER" >> $GITHUB_ENV
+          cd plugin/builds/osx
+          echo "== Info-AU.plist: тип AudioComponents"
+          grep -A12 -i "AudioComponents" Info-AU.plist || echo "AudioComponents не знайдено"
+          echo "== схеми"
+          xcodebuild -list -project Vial.xcodeproj
 
-      - name: Patch .jucer (AU, effect, macOS exporter)
+      - name: Neutralize Rez
         shell: bash
         run: |
-          echo "== усі .jucer"
-          find . -name "*.jucer" -not -path "./juce_tools/*"
-          JUCER=$(find . -name "*.jucer" -path "./plugin/*" | head -n 1)
-          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "./third_party/*" -not -path "./juce_tools/*" -not -path "./standalone/*" -not -path "./headless/*" | head -n 1)
-          echo "JUCER=$JUCER" >> $GITHUB_ENV
-          echo "обраний jucer: $JUCER"
-          python3 - "$JUCER" <<'EOF'
-          import re, sys
-          p = sys.argv[1]
-          s = open(p, encoding="utf-8").read()
-
-          m = re.search(r'pluginFormats="([^"]*)"', s)
-          if m:
-              if "buildAU" not in m.group(1):
-                  s = s.replace(m.group(0), 'pluginFormats="%s,buildAU"' % m.group(1))
-          else:
-              s = s.replace("<JUCERPROJECT ", '<JUCERPROJECT pluginFormats="buildAU" ', 1)
-
-          s = re.sub(r'pluginIsSynth="1"', 'pluginIsSynth="0"', s)
-          def fix(mm):
-              parts = [x for x in mm.group(1).split(",") if x and x != "pluginIsSynth"]
-              return 'pluginCharacteristicsValue="%s"' % ",".join(parts)
-          s = re.sub(r'pluginCharacteristicsValue="([^"]*)"', fix, s)
-          s = re.sub(r'\s+pluginAUMainType="[^"]*"', "", s)
-
-          if "<XCODE_MAC" in s:
-              print("XCODE_MAC already present")
-          else:
-              print("XCODE_MAC missing, adding")
-              lm = re.search(r'<LINUX_MAKE\b[^>]*?(/>|>.*?</LINUX_MAKE>)', s, re.S)
-              blk = lm.group(0) if lm else ""
-              mp = re.search(r'<MODULEPATHS>.*?</MODULEPATHS>', blk, re.S)
-              if not mp:
-                  mp = re.search(r'<MODULEPATHS>.*?</MODULEPATHS>', s, re.S)
-              mp = mp.group(0) if mp else ""
-              head = re.match(r'<LINUX_MAKE\b[^>]*>', blk)
-              head = head.group(0) if head else ""
-              extra = ""
-              for a in ("headerPath", "extraDefs"):
-                  am = re.search(r'\b%s="[^"]*"' % a, head)
-                  if am:
-                      extra += " " + am.group(0)
-              tn = re.search(r'targetName="([^"]*)"', blk)
-              tn = (' targetName="%s"' % tn.group(1)) if tn else ""
-              xc = ('<XCODE_MAC targetFolder="builds/osx"%s>'
-                    '<CONFIGURATIONS>'
-                    '<CONFIGURATION isDebug="1" name="Debug"%s/>'
-                    '<CONFIGURATION isDebug="0" name="Release" optimisation="3"%s/>'
-                    '</CONFIGURATIONS>%s</XCODE_MAC>') % (extra, tn, tn, mp)
-              if "</EXPORTFORMATS>" not in s:
-                  print("У .jucer нема EXPORTFORMATS"); sys.exit(1)
-              s = s.replace("</EXPORTFORMATS>", xc + "</EXPORTFORMATS>", 1)
-
-          open(p, "w", encoding="utf-8").write(s)
-          EOF
-          echo "== параметри плагіна"
-          grep -o 'plugin[A-Za-z]*="[^"]*"' "$JUCER" | head -n 20
-          echo "== експортери"
-          grep -oE '<(XCODE_MAC|LINUX_MAKE|VS20[0-9]+)[^>]*' "$JUCER" | cut -c1-250
-      - name: Force pure audio effect config
-        shell: bash
-        run: |
-          python3 - "$JUCER" <<'EOF'
-          import re, sys
-          p = sys.argv[1]
-          s = open(p, encoding="utf-8").read()
-
-          # прибрати MIDI-прапорці та synth з characteristics
-          def fix(m):
-              bad = {"pluginIsSynth", "pluginWantsMidiIn", "pluginProducesMidiOut", "pluginIsMidiEffectPlugin"}
-              parts = [x for x in m.group(1).split(",") if x and x not in bad]
-              return 'pluginCharacteristicsValue="%s"' % ",".join(parts)
-          s = re.sub(r'pluginCharacteristicsValue="([^"]*)"', fix, s)
-
-          for a in ("pluginIsSynth", "pluginWantsMidiIn", "pluginProducesMidiOut", "pluginIsMidiEffectPlugin"):
-              s = re.sub(r'\b%s="1"' % a, '%s="0"' % a, s)
-
-          # стерео вхід і вихід
-          if re.search(r'pluginChannelConfigs="[^"]*"', s):
-              s = re.sub(r'pluginChannelConfigs="[^"]*"', 'pluginChannelConfigs="{2, 2}"', s)
-          else:
-              s = s.replace("<JUCERPROJECT ", '<JUCERPROJECT pluginChannelConfigs="{2, 2}" ', 1)
-
-          open(p, "w", encoding="utf-8").write(s)
-          EOF
-          grep -o 'plugin[A-Za-z]*="[^"]*"' "$JUCER" | head -n 30
-      - name: Resave project
-        shell: bash
-        run: |
-          "$PROJUCER" --resave "$JUCER"
-          echo "== xcodeproj у репозиторії"
-          find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*"
-
-      - name: Neutralize Rez (AU resource fork not needed on modern macOS)
-        shell: bash
-        run: |
-          find . -name "include_juce_audio_plugin_client_AU.r" -not -path "./juce_tools/*" | while read f; do
+          find . -name "include_juce_audio_plugin_client_AU.r" | while read f; do
             echo "patch: $f"
-            echo "== було:"
-            cat "$f"
             printf '/* intentionally empty */\n' > "$f"
           done
 
@@ -159,69 +48,37 @@ jobs:
         shell: bash
         run: |
           case "${{ inputs.arch }}" in
-            universal) ARCHS_VALUE="x86_64 arm64" ;;
-            x86_64)    ARCHS_VALUE="x86_64" ;;
-            arm64)     ARCHS_VALUE="arm64" ;;
-            *)         ARCHS_VALUE="x86_64" ;;
+            universal) A="x86_64 arm64" ;;
+            arm64)     A="arm64" ;;
+            *)         A="x86_64" ;;
           esac
-          echo "ARCHS: $ARCHS_VALUE"
-
-          JUCER_DIR=$(dirname "$JUCER")
-          XPROJ=$(find "$JUCER_DIR" -name "*.xcodeproj" -not -path "*/standalone/*" -not -path "*/headless/*" | head -n 1)
-          [ -z "$XPROJ" ] && XPROJ=$(find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*" -not -path "./standalone/*" -not -path "./headless/*" | head -n 1)
-          echo "xcodeproj: $XPROJ"
-          [ -z "$XPROJ" ] && { echo "xcodeproj плагіна не знайдено"; exit 1; }
-
-          SCHEMES=$(xcodebuild -list -project "$XPROJ" | sed -n '/Schemes:/,$p' | tail -n +2 | sed 's/^ *//' | grep -v '^$')
-          SCHEME=$(echo "$SCHEMES" | grep -E "AU$" | head -n 1)
-          [ -z "$SCHEME" ] && SCHEME=$(echo "$SCHEMES" | grep -i "AU" | head -n 1)
-          echo "scheme: $SCHEME"
-          [ -z "$SCHEME" ] && { echo "Схеми AU нема у цьому проєкті"; exit 1; }
-
-          xcodebuild -project "$XPROJ" -scheme "$SCHEME" -configuration Release \
-            ARCHS="$ARCHS_VALUE" ONLY_ACTIVE_ARCH=NO \
+          cd plugin/builds/osx
+          xcodebuild -project Vial.xcodeproj -scheme "Vial - AU" \
+            -configuration Release ARCHS="$A" ONLY_ACTIVE_ARCH=NO \
             MACOSX_DEPLOYMENT_TARGET=10.13 \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4 \
-            > build.log 2>&1
+            > ../../../build.log 2>&1
 
       - name: Show errors only
         if: failure()
         shell: bash
         run: |
-          echo "===== ПОМИЛКИ ====="
           grep -n -E "error:|fatal error|ld: |\*\* BUILD" build.log | head -n 40 || true
-          echo "===== ОСТАННІ 30 РЯДКІВ ====="
           tail -n 30 build.log
 
       - name: Collect
         shell: bash
         run: |
           mkdir out
-          find . -name "*.component" -type d -not -path "./juce_tools/*" | while read c; do
-            cp -R "$c" out/
-          done
+          find . -name "*.component" -type d | while read c; do cp -R "$c" out/; done
           for c in out/*.component; do
             codesign --force --deep -s - "$c"
-            echo "== $c"
             lipo -archs "$c/Contents/MacOS/"* || true
           done
-          
-
-      - name: Check AU registration (info only)
-        continue-on-error: true
-        shell: bash
-        run: |
-          echo "== AudioComponents в Info.plist"
-          plutil -p out/*.component/Contents/Info.plist | grep -A12 AudioComponents || echo "AudioComponents НЕ знайдено"
-          mkdir -p ~/Library/Audio/Plug-Ins/Components
-          cp -R out/*.component ~/Library/Audio/Plug-Ins/Components/
-          killall -9 AudioComponentRegistrar || true
-          sleep 3
-          echo "== auval -a"
-          auval -a || true
+          plutil -p out/*.component/Contents/Info.plist | grep -A12 AudioComponents || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vital_fx
+          name: vile_fx
           path: out/*.component
           if-no-files-found: error
