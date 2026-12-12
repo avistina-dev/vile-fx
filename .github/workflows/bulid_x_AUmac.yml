@@ -11,16 +11,35 @@ on:
           - x86_64
           - universal
           - arm64
+      runner:
+        description: "Образ macOS"
+        type: choice
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
+      - name: Pick older Xcode
+        shell: bash
+        run: |
+          ls -d /Applications/Xcode*.app
+          OLD=$(ls -d /Applications/Xcode_*.app | sort -V | head -n 1)
+          echo "Вибрано: $OLD"
+          sudo xcode-select -s "$OLD/Contents/Developer"
+          xcodebuild -version
+          ls "$OLD/Contents/Developer/usr/bin" | grep -i "^rez" || echo "Rez відсутній"
+
       - name: Get and build Projucer
+        shell: bash
         run: |
           git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce_tools
           xcodebuild -project juce_tools/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj \
@@ -32,6 +51,7 @@ jobs:
           echo "PROJUCER=$PROJUCER" >> $GITHUB_ENV
 
       - name: Patch .jucer (AU, effect, macOS exporter)
+        shell: bash
         run: |
           echo "== усі .jucer"
           find . -name "*.jucer" -not -path "./juce_tools/*"
@@ -94,12 +114,14 @@ jobs:
           grep -oE '<(XCODE_MAC|LINUX_MAKE|VS20[0-9]+)[^>]*' "$JUCER" | cut -c1-250
 
       - name: Resave project
+        shell: bash
         run: |
           "$PROJUCER" --resave "$JUCER"
           echo "== xcodeproj у репозиторії"
           find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*"
 
       - name: Build AU
+        shell: bash
         run: |
           case "${{ inputs.arch }}" in
             universal) ARCHS_VALUE="x86_64 arm64" ;;
@@ -115,7 +137,6 @@ jobs:
           echo "xcodeproj: $XPROJ"
           [ -z "$XPROJ" ] && { echo "xcodeproj плагіна не знайдено"; exit 1; }
 
-          xcodebuild -list -project "$XPROJ"
           SCHEMES=$(xcodebuild -list -project "$XPROJ" | sed -n '/Schemes:/,$p' | tail -n +2 | sed 's/^ *//' | grep -v '^$')
           SCHEME=$(echo "$SCHEMES" | grep -E "AU$" | head -n 1)
           [ -z "$SCHEME" ] && SCHEME=$(echo "$SCHEMES" | grep -i "AU" | head -n 1)
@@ -125,9 +146,20 @@ jobs:
           xcodebuild -project "$XPROJ" -scheme "$SCHEME" -configuration Release \
             ARCHS="$ARCHS_VALUE" ONLY_ACTIVE_ARCH=NO \
             MACOSX_DEPLOYMENT_TARGET=10.13 \
-            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4 \
+            > build.log 2>&1
+
+      - name: Show errors only
+        if: failure()
+        shell: bash
+        run: |
+          echo "===== ПОМИЛКИ ====="
+          grep -n -E "error:|Rez|fatal error|ld: " build.log | head -n 40 || true
+          echo "===== ОСТАННІ 30 РЯДКІВ ====="
+          tail -n 30 build.log
 
       - name: Collect
+        shell: bash
         run: |
           mkdir out
           find . -name "*.component" -type d -not -path "./juce_tools/*" | while read c; do
