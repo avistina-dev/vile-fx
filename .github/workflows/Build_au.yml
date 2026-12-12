@@ -1,5 +1,16 @@
 name: build-au
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Архітектура"
+        type: choice
+        default: "universal"
+        options:
+          - universal
+          - x86_64
+          - arm64
 
 jobs:
   build:
@@ -9,35 +20,21 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Find JUCE
+      - name: Get and build Projucer
         run: |
-          CORE=$(find . -type f -name juce_core.h -path "*juce_core/*" | head -n 1)
-          echo "juce_core: $CORE"
-          JUCE_DIR=$(cd "$(dirname "$CORE")/../.." && pwd)
-          echo "JUCE_DIR=$JUCE_DIR" >> $GITHUB_ENV
-          echo "JUCE root: $JUCE_DIR"
-          ls "$JUCE_DIR"
-
-      - name: Build Projucer
-        run: |
-          if [ -d "$JUCE_DIR/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj" ]; then
-            xcodebuild -project "$JUCE_DIR/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj" \
-              -configuration Release CONFIGURATION_BUILD_DIR="$PWD/projucer_out" \
-              CODE_SIGN_IDENTITY="" CODE_SIGNING_ALLOWED=NO
-          elif [ -f "$JUCE_DIR/CMakeLists.txt" ]; then
-            cmake -S "$JUCE_DIR" -B pbuild -DJUCE_BUILD_EXTRAS=ON -DCMAKE_BUILD_TYPE=Release
-            cmake --build pbuild --target Projucer --config Release -j4
-          else
-            echo "Не знайшов спосіб зібрати Projucer"; exit 1
-          fi
-          PROJUCER=$(find "$PWD" -type f -name Projucer -path "*MacOS*" | head -n 1)
+          git clone --depth 1 --branch 7.0.12 https://github.com/juce-framework/JUCE.git juce_tools
+          xcodebuild -project juce_tools/extras/Projucer/Builds/MacOSX/Projucer.xcodeproj \
+            -configuration Release \
+            CONFIGURATION_BUILD_DIR="$PWD/projucer_out" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
+          PROJUCER="$PWD/projucer_out/Projucer.app/Contents/MacOS/Projucer"
+          ls -la "$PROJUCER"
           echo "PROJUCER=$PROJUCER" >> $GITHUB_ENV
-          echo "Projucer: $PROJUCER"
 
       - name: Patch .jucer (AU, effect)
         run: |
-          JUCER=$(find . -name "*.jucer" -not -path "*/third_party/*" -path "*plugin*" | head -n 1)
-          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "*JUCE*" | head -n 1)
+          JUCER=$(find . -name "*.jucer" -path "*plugin*" -not -path "*/third_party/*" | head -n 1)
+          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "*/third_party/*" -not -path "./juce_tools/*" | head -n 1)
           echo "JUCER=$JUCER" >> $GITHUB_ENV
           echo "jucer: $JUCER"
           python3 - "$JUCER" <<'EOF'
@@ -68,22 +65,34 @@ jobs:
 
       - name: Build AU
         run: |
+          case "${{ inputs.arch }}" in
+            universal) ARCHS_VALUE="x86_64 arm64" ;;
+            x86_64)    ARCHS_VALUE="x86_64" ;;
+            arm64)     ARCHS_VALUE="arm64" ;;
+            *)         ARCHS_VALUE="x86_64 arm64" ;;
+          esac
+          echo "ARCHS: $ARCHS_VALUE"
           XPROJ=$(find "$(dirname "$JUCER")" -name "*.xcodeproj" -path "*MacOSX*" | head -n 1)
           echo "xcodeproj: $XPROJ"
           xcodebuild -list -project "$XPROJ"
           SCHEME=$(xcodebuild -list -project "$XPROJ" | grep -E " AU$" | head -n 1 | sed 's/^ *//')
           echo "scheme: $SCHEME"
           xcodebuild -project "$XPROJ" -scheme "$SCHEME" -configuration Release \
+            ARCHS="$ARCHS_VALUE" ONLY_ACTIVE_ARCH=NO \
+            MACOSX_DEPLOYMENT_TARGET=10.13 \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES -jobs 4
 
       - name: Collect
         run: |
           mkdir out
-          find . -name "*.component" -type d | while read c; do
+          find . -name "*.component" -type d -not -path "./juce_tools/*" | while read c; do
             cp -R "$c" out/
           done
-          for c in out/*.component; do codesign --force --deep -s - "$c"; done
-          ls -la out
+          for c in out/*.component; do
+            codesign --force --deep -s - "$c"
+            echo "== $c"
+            lipo -archs "$c/Contents/MacOS/"* || true
+          done
           cd out && zip -r ../au.zip . && cd ..
 
       - uses: actions/upload-artifact@v4
