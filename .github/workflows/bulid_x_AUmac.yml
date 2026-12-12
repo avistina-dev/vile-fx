@@ -6,10 +6,10 @@ on:
       arch:
         description: "Архітектура"
         type: choice
-        default: "universal"
+        default: "x86_64"
         options:
-          - universal
           - x86_64
+          - universal
           - arm64
 
 jobs:
@@ -33,18 +33,17 @@ jobs:
 
       - name: Patch .jucer (AU, effect, macOS exporter)
         run: |
-          JUCER=$(find . -name "*.jucer" -path "*plugin*" -not -path "./third_party/*" -not -path "./juce_tools/*" | head -n 1)
-          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "./third_party/*" -not -path "./juce_tools/*" | head -n 1)
-          echo "JUCER=$JUCER" >> $GITHUB_ENV
-          echo "jucer: $JUCER"
           echo "== усі .jucer"
           find . -name "*.jucer" -not -path "./juce_tools/*"
+          JUCER=$(find . -name "*.jucer" -path "./plugin/*" | head -n 1)
+          [ -z "$JUCER" ] && JUCER=$(find . -name "*.jucer" -not -path "./third_party/*" -not -path "./juce_tools/*" -not -path "./standalone/*" -not -path "./headless/*" | head -n 1)
+          echo "JUCER=$JUCER" >> $GITHUB_ENV
+          echo "обраний jucer: $JUCER"
           python3 - "$JUCER" <<'EOF'
           import re, sys
           p = sys.argv[1]
           s = open(p, encoding="utf-8").read()
 
-          # AU формат
           m = re.search(r'pluginFormats="([^"]*)"', s)
           if m:
               if "buildAU" not in m.group(1):
@@ -52,7 +51,6 @@ jobs:
           else:
               s = s.replace("<JUCERPROJECT ", '<JUCERPROJECT pluginFormats="buildAU" ', 1)
 
-          # ефект, не синтезатор
           s = re.sub(r'pluginIsSynth="1"', 'pluginIsSynth="0"', s)
           def fix(mm):
               parts = [x for x in mm.group(1).split(",") if x and x != "pluginIsSynth"]
@@ -60,7 +58,6 @@ jobs:
           s = re.sub(r'pluginCharacteristicsValue="([^"]*)"', fix, s)
           s = re.sub(r'\s+pluginAUMainType="[^"]*"', "", s)
 
-          # macOS експортер
           if "<XCODE_MAC" in s:
               print("XCODE_MAC already present")
           else:
@@ -80,7 +77,7 @@ jobs:
                       extra += " " + am.group(0)
               tn = re.search(r'targetName="([^"]*)"', blk)
               tn = (' targetName="%s"' % tn.group(1)) if tn else ""
-              xc = ('<XCODE_MAC targetFolder="Builds/MacOSX"%s>'
+              xc = ('<XCODE_MAC targetFolder="builds/osx"%s>'
                     '<CONFIGURATIONS>'
                     '<CONFIGURATION isDebug="1" name="Debug"%s/>'
                     '<CONFIGURATION isDebug="0" name="Release" optimisation="3"%s/>'
@@ -108,16 +105,23 @@ jobs:
             universal) ARCHS_VALUE="x86_64 arm64" ;;
             x86_64)    ARCHS_VALUE="x86_64" ;;
             arm64)     ARCHS_VALUE="arm64" ;;
-            *)         ARCHS_VALUE="x86_64 arm64" ;;
+            *)         ARCHS_VALUE="x86_64" ;;
           esac
           echo "ARCHS: $ARCHS_VALUE"
-          XPROJ=$(find . -name "*.xcodeproj" -path "*MacOSX*" -not -path "./juce_tools/*" -not -path "./third_party/*" | head -n 1)
-          [ -z "$XPROJ" ] && XPROJ=$(find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*" | head -n 1)
+
+          JUCER_DIR=$(dirname "$JUCER")
+          XPROJ=$(find "$JUCER_DIR" -name "*.xcodeproj" -not -path "*/standalone/*" -not -path "*/headless/*" | head -n 1)
+          [ -z "$XPROJ" ] && XPROJ=$(find . -name "*.xcodeproj" -not -path "./juce_tools/*" -not -path "./third_party/*" -not -path "./standalone/*" -not -path "./headless/*" | head -n 1)
           echo "xcodeproj: $XPROJ"
-          [ -z "$XPROJ" ] && { echo "xcodeproj не знайдено"; exit 1; }
+          [ -z "$XPROJ" ] && { echo "xcodeproj плагіна не знайдено"; exit 1; }
+
           xcodebuild -list -project "$XPROJ"
-          SCHEME=$(xcodebuild -list -project "$XPROJ" | grep -E " AU$" | head -n 1 | sed 's/^ *//')
+          SCHEMES=$(xcodebuild -list -project "$XPROJ" | sed -n '/Schemes:/,$p' | tail -n +2 | sed 's/^ *//' | grep -v '^$')
+          SCHEME=$(echo "$SCHEMES" | grep -E "AU$" | head -n 1)
+          [ -z "$SCHEME" ] && SCHEME=$(echo "$SCHEMES" | grep -i "AU" | head -n 1)
           echo "scheme: $SCHEME"
+          [ -z "$SCHEME" ] && { echo "Схеми AU нема у цьому проєкті"; exit 1; }
+
           xcodebuild -project "$XPROJ" -scheme "$SCHEME" -configuration Release \
             ARCHS="$ARCHS_VALUE" ONLY_ACTIVE_ARCH=NO \
             MACOSX_DEPLOYMENT_TARGET=10.13 \
