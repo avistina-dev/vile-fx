@@ -179,7 +179,7 @@ jobs:
             echo "== $c"
             lipo -archs "$c/Contents/MacOS/"* || true
           done
-          cd out && zip -r ../au.zip . && cd ..
+          
 
       - name: Check AU registration (info only)
         continue-on-error: true
@@ -197,4 +197,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: vital_fx
-          path: vital_fx.component
+          path: out/*.component
+          if-no-files-found: error
